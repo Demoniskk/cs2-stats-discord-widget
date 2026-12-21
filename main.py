@@ -443,39 +443,30 @@ def check_and_update():
         "value_updated_at": last_state.get("value_updated_at")
     }
 
-    # Only compare fields displayed in Discord
-    visible_keys = [
-        "premier",
-        "wingman",
-        "name",
-        "value",
-        "hours"
-    ]
-
+    visible_keys = ["premier", "wingman", "name", "value", "hours"]
+    
     changed = any(
         new_state.get(key) != last_state.get(key)
         for key in visible_keys
     )
-
-    if changed:
-        print("Change detected. Updating Discord...")
-
-        success = send_discord_update(
-            premier,
-            wingman,
-            player_name,
-            inventory_value,
-            cs2_hours
-        )
-
-        if success:
+    
+    # Always send the latest profile to Discord
+    success = send_discord_update(
+        new_state["name"],
+        new_state["premier"],
+        new_state["wingman"],
+        new_state["value"],
+        new_state["hours"]
+    )
+    
+    if success:
+        if changed:
             save_state(new_state)
-            print("State saved successfully.")
+            print("Profile changed. State saved.")
         else:
-            print("Discord update failed. State not updated.")
-
+            print("No profile changes. State file left unchanged.")
     else:
-        print("No profile changes detected.")
+        print("Discord update failed. State file left unchanged.")
         save_state(new_state)
 
     print("--------------------------------")
