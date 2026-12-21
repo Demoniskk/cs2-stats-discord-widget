@@ -1,9 +1,11 @@
+
 name: CS2 Tracker
 
 on:
   schedule:
-    - cron: "0 */1 * * *"
+    - cron: "0 * * * *"
   workflow_dispatch:
+
 jobs:
   run-script:
     runs-on: ubuntu-latest
@@ -27,6 +29,7 @@ jobs:
           DISCORD_BOT_TOKEN: ${{ secrets.DISCORD_BOT_TOKEN }}
           LEETIFY_KEY: ${{ secrets.LEETIFY_KEY }}
           STEAM_API_KEY: ${{ secrets.STEAM_API_KEY }}
+          STEAMWEBAPI_KEY: ${{ secrets.STEAMWEBAPI_KEY }}
           STEAM64_ID: ${{ secrets.STEAM64_ID }}
         run: python main.py
 
