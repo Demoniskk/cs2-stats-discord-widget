@@ -2,6 +2,7 @@
 import requests
 import json
 import os
+from datetime import datetime, timezone, timedelta
 from decimal import Decimal, InvalidOperation
 
 STATE_FILE = "state.json"
@@ -15,7 +16,7 @@ STEAM_API_KEY = os.getenv("STEAM_API_KEY")
 STEAMWEBAPI_KEY = os.getenv("STEAMWEBAPI_KEY")
 STEAM64_ID = os.getenv("STEAM64_ID")
 
-STEAMWEBAPI_BASE = "https://www.steamwebapi.com/steam/api"
+BUFF_CACHE_DAYS = 5
 CURRENCY = "USD"
 
 WINGMAN_RANKS = {
@@ -50,7 +51,8 @@ def load_state():
         "wingman": None,
         "name": None,
         "value": None,
-        "hours": None
+        "hours": None,
+        "value_updated_at": None
     }
 
     if not os.path.exists(STATE_FILE):
@@ -73,7 +75,7 @@ def save_state(state):
         json.dump(state, f, indent=4)
 
 
-# ---------------- API CALLS ---------------- #
+# ---------------- LEETIFY API ---------------- #
 
 def get_leetify_data():
     url = (
@@ -81,7 +83,9 @@ def get_leetify_data():
         f"?steam64_id={STEAM64_ID}"
     )
 
-    headers = {"_leetify_key": LEETIFY_KEY}
+    headers = {
+        "_leetify_key": LEETIFY_KEY
+    }
 
     try:
         r = session.get(url, headers=headers, timeout=30)
@@ -93,24 +97,19 @@ def get_leetify_data():
         return None
 
 
-def get_buff163_value():
-    """
-    Fetches the CS2 inventory through SteamWebAPI.
+# ---------------- BUFF163 PRICING ---------------- #
 
-    markets=buff restricts third-party pricing to Buff163.
-    pricereal is therefore the Buff163 price, not a blended
-    price from multiple marketplaces.
+def fetch_buff163_value():
+    """
+    Fetches CS2 inventory pricing from SteamWebAPI.
+    markets=buff requests Buff163 pricing.
     """
 
     if not STEAMWEBAPI_KEY:
-        print("Missing STEAMWEBAPI_KEY environment variable.")
+        print("Missing STEAMWEBAPI_KEY.")
         return None
 
-    if not STEAM64_ID:
-        print("Missing STEAM64_ID environment variable.")
-        return None
-
-    url = f"{STEAMWEBAPI_BASE}/inventory"
+    url = "https://www.steamwebapi.com/steam/api/inventory"
 
     headers = {
         "X-Api-Key": STEAMWEBAPI_KEY
@@ -143,7 +142,6 @@ def get_buff163_value():
             r.raise_for_status()
             data = r.json()
 
-            # SteamWebAPI normally returns an array of parsed items.
             if isinstance(data, dict):
                 if data.get("error"):
                     raise RuntimeError(data["error"])
@@ -156,26 +154,24 @@ def get_buff163_value():
 
                 if items is None:
                     raise RuntimeError(
-                        f"Unexpected inventory response: {data}"
+                        f"Unexpected API response: {data}"
                     )
+
             elif isinstance(data, list):
                 items = data
+
             else:
                 raise RuntimeError(
-                    f"Unexpected inventory response type: {type(data)}"
+                    f"Unexpected response type: {type(data)}"
                 )
 
             for item in items:
-                # With group=1, count represents the quantity
-                # of identical items. Fall back to amount or 1.
                 quantity = int(
                     item.get("count")
                     or item.get("amount")
                     or 1
                 )
 
-                # Because markets=buff is set, pricereal is
-                # calculated using Buff163 prices only.
                 price = item.get("pricereal")
 
                 if price is None:
@@ -195,8 +191,6 @@ def get_buff163_value():
                 total_value += price * quantity
                 priced_items += quantity
 
-            # SteamWebAPI uses the last_assetid response header
-            # to indicate that another inventory page is available.
             last_assetid = (
                 r.headers.get("last_assetid")
                 or r.headers.get("Last-Assetid")
@@ -209,25 +203,81 @@ def get_buff163_value():
 
         if priced_items == 0:
             raise RuntimeError(
-                "No inventory items had usable Buff163 prices."
+                "No items had usable Buff163 prices."
             )
 
         if unpriced_items:
             print(
-                f"Warning: {unpriced_items} items had no usable "
-                "Buff163 price and were excluded from the total."
+                f"Warning: {unpriced_items} items "
+                "had no Buff163 price."
             )
 
-        print(f"Buff163-priced item quantity: {priced_items}")
-        print(f"Items without prices: {unpriced_items}")
-        print(f"Buff163 inventory value: {total_value:.2f} {CURRENCY}")
+        print(f"Priced item quantity: {priced_items}")
+        print(f"Unpriced item quantity: {unpriced_items}")
+        print(f"New Buff163 inventory value: ${total_value:.2f}")
 
         return f"{total_value:.2f}"
 
     except (requests.RequestException, ValueError, RuntimeError) as e:
-        print(f"SteamWebAPI inventory error: {e}")
+        print(f"Buff163 API error: {e}")
         return None
 
+
+def get_buff163_value(state):
+    """
+    Returns cached inventory value unless older than 5 days.
+    Saves successful refreshes immediately.
+    """
+
+    cached_value = state.get("value")
+    updated_at = state.get("value_updated_at")
+
+    if cached_value is not None and updated_at:
+        try:
+            last_update = datetime.fromisoformat(updated_at)
+
+            if last_update.tzinfo is None:
+                last_update = last_update.replace(
+                    tzinfo=timezone.utc
+                )
+
+            age = datetime.now(timezone.utc) - last_update
+
+            if age < timedelta(days=BUFF_CACHE_DAYS):
+                remaining = timedelta(days=BUFF_CACHE_DAYS) - age
+
+                print(f"Using cached inventory value: ${cached_value}")
+                print(f"Next price refresh in: {remaining}")
+
+                return cached_value
+
+        except (ValueError, TypeError):
+            print("Invalid price cache. Refreshing.")
+
+    print("Price cache expired. Fetching Buff163 prices...")
+
+    new_value = fetch_buff163_value()
+
+    if new_value is not None:
+        state["value"] = new_value
+        state["value_updated_at"] = (
+            datetime.now(timezone.utc).isoformat()
+        )
+
+        save_state(state)
+
+        print(f"Buff163 value cache updated: ${new_value}")
+        return new_value
+
+    if cached_value is not None:
+        print("Price request failed. Using previous cached value.")
+        return cached_value
+
+    print("No cached inventory value available.")
+    return None
+
+
+# ---------------- STEAM PLAYTIME ---------------- #
 
 def get_cs2_hours():
     url = (
@@ -245,13 +295,15 @@ def get_cs2_hours():
     try:
         r = session.get(url, params=params, timeout=30)
         r.raise_for_status()
-        data = r.json()
 
+        data = r.json()
         games = data.get("response", {}).get("games", [])
 
         for game in games:
             if game.get("appid") == 730:
-                return str(game.get("playtime_forever", 0) // 60)
+                return str(
+                    game.get("playtime_forever", 0) // 60
+                )
 
         return "0"
 
@@ -326,6 +378,7 @@ def send_discord_update(
         )
 
         r.raise_for_status()
+
         print(f"Discord update successful: {r.status_code}")
         return True
 
@@ -341,68 +394,92 @@ def send_discord_update(
 # ---------------- MAIN LOGIC ---------------- #
 
 def check_and_update():
-    print("Running update check...")
+    print("Running CS2 tracker...")
+    print("--------------------------------")
 
     last_state = load_state()
 
+    # Get Leetify data
     data = get_leetify_data()
 
     if not data:
-        print("Failed to get Leetify data.")
+        print("Failed to retrieve Leetify data.")
         return
 
-    # Do not update Discord with a fake zero if pricing fails.
-    inventory_value = get_buff163_value()
+    # Get cached Buff163 value or refresh if expired
+    inventory_value = get_buff163_value(last_state)
 
     if inventory_value is None:
-        print("Could not retrieve Buff163 inventory value.")
-        print("Skipping Discord update.")
+        print("No inventory value available. Skipping update.")
         return
 
+    # Get Steam playtime
     cs2_hours = get_cs2_hours()
 
     if cs2_hours is None:
-        print("Could not retrieve CS2 playtime.")
-        print("Skipping Discord update.")
+        print("Failed to retrieve CS2 hours. Skipping update.")
         return
 
+    # Extract profile data
     premier = data.get("ranks", {}).get("premier")
     wingman = data.get("ranks", {}).get("wingman")
     player_name = data.get("name")
 
-    print(
-        f"Current: {premier}, {wingman}, {player_name}, "
-        f"${inventory_value}, {cs2_hours} hours"
-    )
-
-    print(f"Last: {last_state}")
+    print("--------------------------------")
+    print("CURRENT PROFILE")
+    print(f"Name: {player_name}")
+    print(f"Premier: {premier}")
+    print(f"Wingman: {wingman}")
+    print(f"Inventory: ${inventory_value}")
+    print(f"CS2 Hours: {cs2_hours}")
+    print("--------------------------------")
 
     new_state = {
         "premier": premier,
         "wingman": wingman,
         "name": player_name,
         "value": inventory_value,
-        "hours": cs2_hours
+        "hours": cs2_hours,
+        "value_updated_at": last_state.get("value_updated_at")
     }
 
-    if new_state == last_state:
-        print("No changes detected.")
-        return
+    # Only compare fields displayed in Discord
+    visible_keys = [
+        "premier",
+        "wingman",
+        "name",
+        "value",
+        "hours"
+    ]
 
-    print("Change detected, updating Discord...")
-
-    success = send_discord_update(
-        premier,
-        wingman,
-        player_name,
-        inventory_value,
-        cs2_hours
+    changed = any(
+        new_state.get(key) != last_state.get(key)
+        for key in visible_keys
     )
 
-    # Only save state after Discord confirms the update.
-    if success:
+    if changed:
+        print("Change detected. Updating Discord...")
+
+        success = send_discord_update(
+            premier,
+            wingman,
+            player_name,
+            inventory_value,
+            cs2_hours
+        )
+
+        if success:
+            save_state(new_state)
+            print("State saved successfully.")
+        else:
+            print("Discord update failed. State not updated.")
+
+    else:
+        print("No profile changes detected.")
         save_state(new_state)
-        print("State saved successfully.")
+
+    print("--------------------------------")
+    print("Tracker finished.")
 
 
 if __name__ == "__main__":
