@@ -1,4 +1,3 @@
-
 import requests
 import json
 import os
@@ -226,7 +225,7 @@ def fetch_buff163_value():
 def get_buff163_value(state):
     """
     Returns cached inventory value unless older than 5 days.
-    Saves successful refreshes immediately.
+    Updates the supplied state in memory but does not save it.
     """
 
     cached_value = state.get("value")
@@ -264,9 +263,7 @@ def get_buff163_value(state):
             datetime.now(timezone.utc).isoformat()
         )
 
-        save_state(state)
-
-        print(f"Buff163 value cache updated: ${new_value}")
+        print(f"Buff163 value refreshed: ${new_value}")
         return new_value
 
     if cached_value is not None:
@@ -397,30 +394,35 @@ def check_and_update():
     print("Running CS2 tracker...")
     print("--------------------------------")
 
+    # Keep the original state untouched for comparison.
     last_state = load_state()
 
-    # Get Leetify data
+    # Work on a separate copy so cache refreshes do not
+    # overwrite the previous saved state.
+    working_state = last_state.copy()
+
+    # Get Leetify data.
     data = get_leetify_data()
 
     if not data:
         print("Failed to retrieve Leetify data.")
         return
 
-    # Get cached Buff163 value or refresh if expired
-    inventory_value = get_buff163_value(last_state)
+    # Get cached Buff163 value or refresh if expired.
+    inventory_value = get_buff163_value(working_state)
 
     if inventory_value is None:
         print("No inventory value available. Skipping update.")
         return
 
-    # Get Steam playtime
+    # Get Steam playtime.
     cs2_hours = get_cs2_hours()
 
     if cs2_hours is None:
         print("Failed to retrieve CS2 hours. Skipping update.")
         return
 
-    # Extract profile data
+    # Extract profile data.
     premier = data.get("ranks", {}).get("premier")
     wingman = data.get("ranks", {}).get("wingman")
     player_name = data.get("name")
@@ -440,34 +442,52 @@ def check_and_update():
         "name": player_name,
         "value": inventory_value,
         "hours": cs2_hours,
-        "value_updated_at": last_state.get("value_updated_at")
+        "value_updated_at": working_state.get("value_updated_at")
     }
 
-    visible_keys = ["premier", "wingman", "name", "value", "hours"]
-    
+    # Check whether visible profile values changed.
+    visible_keys = [
+        "premier",
+        "wingman",
+        "name",
+        "value",
+        "hours"
+    ]
+
     changed = any(
         new_state.get(key) != last_state.get(key)
         for key in visible_keys
     )
-    
-    # Always send the latest profile to Discord
+
+    # Also save if the Buff163 cache timestamp was refreshed.
+    cache_refreshed = (
+        new_state.get("value_updated_at")
+        != last_state.get("value_updated_at")
+    )
+
+    # Always send the latest profile to Discord.
+    # Argument order is important!
     success = send_discord_update(
-        new_state["name"],
         new_state["premier"],
         new_state["wingman"],
+        new_state["name"],
         new_state["value"],
         new_state["hours"]
     )
-    
+
     if success:
-        if changed:
+        if changed or cache_refreshed:
             save_state(new_state)
-            print("Profile changed. State saved.")
+
+            if changed:
+                print("Profile changed. State saved.")
+            else:
+                print("Buff163 cache refreshed. State saved.")
         else:
-            print("No profile changes. State file left unchanged.")
+            print("No changes detected. State file left unchanged.")
+
     else:
         print("Discord update failed. State file left unchanged.")
-        save_state(new_state)
 
     print("--------------------------------")
     print("Tracker finished.")
