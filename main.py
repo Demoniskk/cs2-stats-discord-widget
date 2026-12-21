@@ -1,15 +1,22 @@
+
 import requests
 import json
 import os
+from decimal import Decimal, InvalidOperation
 
 STATE_FILE = "state.json"
 
 DISCORD_APPLICATION_ID = os.getenv("DISCORD_APPLICATION_ID")
 DISCORD_USER_ID = os.getenv("DISCORD_USER_ID")
 DISCORD_BOT_TOKEN = os.getenv("DISCORD_BOT_TOKEN")
+
 LEETIFY_KEY = os.getenv("LEETIFY_KEY")
 STEAM_API_KEY = os.getenv("STEAM_API_KEY")
+STEAMWEBAPI_KEY = os.getenv("STEAMWEBAPI_KEY")
 STEAM64_ID = os.getenv("STEAM64_ID")
+
+STEAMWEBAPI_BASE = "https://www.steamwebapi.com/steam/api"
+CURRENCY = "USD"
 
 WINGMAN_RANKS = {
     1: "Silver 1",
@@ -32,151 +39,304 @@ WINGMAN_RANKS = {
     18: "The Global Elite"
 }
 
+session = requests.Session()
+
+
 # ---------------- STATE HANDLING ---------------- #
 
 def load_state():
-    if not os.path.exists(STATE_FILE):
-        return {
-            "premier": None,
-            "wingman": None,
-            "name": None,
-            "value": None,
-            "hours": None
-        }
+    defaults = {
+        "premier": None,
+        "wingman": None,
+        "name": None,
+        "value": None,
+        "hours": None
+    }
 
-    with open(STATE_FILE, "r") as f:
-        return json.load(f)
+    if not os.path.exists(STATE_FILE):
+        return defaults
+
+    try:
+        with open(STATE_FILE, "r") as f:
+            saved = json.load(f)
+
+        defaults.update(saved)
+        return defaults
+
+    except (json.JSONDecodeError, OSError) as e:
+        print(f"Could not load state: {e}")
+        return defaults
 
 
 def save_state(state):
     with open(STATE_FILE, "w") as f:
-        json.dump(state, f)
+        json.dump(state, f, indent=4)
+
 
 # ---------------- API CALLS ---------------- #
 
 def get_leetify_data():
-    url = f"https://api-public.cs-prod.leetify.com/v3/profile?steam64_id={STEAM64_ID}"
+    url = (
+        "https://api-public.cs-prod.leetify.com/v3/profile"
+        f"?steam64_id={STEAM64_ID}"
+    )
+
     headers = {"_leetify_key": LEETIFY_KEY}
 
     try:
-        r = requests.get(url, headers=headers)
+        r = session.get(url, headers=headers, timeout=30)
         r.raise_for_status()
         return r.json()
-    except Exception as e:
+
+    except requests.RequestException as e:
         print(f"Leetify API error: {e}")
         return None
 
 
 def get_buff163_value():
+    """
+    Fetches the CS2 inventory through SteamWebAPI.
+
+    markets=buff restricts third-party pricing to Buff163.
+    pricereal is therefore the Buff163 price, not a blended
+    price from multiple marketplaces.
+    """
+
+    if not STEAMWEBAPI_KEY:
+        print("Missing STEAMWEBAPI_KEY environment variable.")
+        return None
+
+    if not STEAM64_ID:
+        print("Missing STEAM64_ID environment variable.")
+        return None
+
+    url = f"{STEAMWEBAPI_BASE}/inventory"
+
+    headers = {
+        "X-Api-Key": STEAMWEBAPI_KEY
+    }
+
+    params = {
+        "steam_id": STEAM64_ID,
+        "game": "cs2",
+        "markets": "buff",
+        "currency": CURRENCY,
+        "parse": "1",
+        "group": "1",
+        "limit": "10000",
+        "production": "1"
+    }
+
+    total_value = Decimal("0")
+    priced_items = 0
+    unpriced_items = 0
+
     try:
-        url = f"https://steamcommunity.com/inventory/{STEAM64_ID}/730/2"
-        params = {"l": "english", "count": 2000}
-
-        inventory = []
-
         while True:
-            r = requests.get(url, params=params, timeout=30)
+            r = session.get(
+                url,
+                headers=headers,
+                params=params,
+                timeout=60
+            )
+
             r.raise_for_status()
             data = r.json()
 
-            if data.get("success") != 1:
-                raise Exception(f"Steam inventory failed: {data}")
+            # SteamWebAPI normally returns an array of parsed items.
+            if isinstance(data, dict):
+                if data.get("error"):
+                    raise RuntimeError(data["error"])
 
-            descriptions = {
-                (d["classid"], d["instanceid"]): d
-                for d in data.get("descriptions", [])
-            }
-
-            for asset in data.get("assets", []):
-                description = descriptions.get(
-                    (asset["classid"], asset["instanceid"])
+                items = (
+                    data.get("items")
+                    or data.get("data")
+                    or data.get("inventory")
                 )
 
-                if description and description.get("market_hash_name"):
-                    inventory.append({
-                        "name": description["market_hash_name"],
-                        "amount": int(asset.get("amount", 1))
-                    })
+                if items is None:
+                    raise RuntimeError(
+                        f"Unexpected inventory response: {data}"
+                    )
+            elif isinstance(data, list):
+                items = data
+            else:
+                raise RuntimeError(
+                    f"Unexpected inventory response type: {type(data)}"
+                )
 
-            if not data.get("more_items"):
+            for item in items:
+                # With group=1, count represents the quantity
+                # of identical items. Fall back to amount or 1.
+                quantity = int(
+                    item.get("count")
+                    or item.get("amount")
+                    or 1
+                )
+
+                # Because markets=buff is set, pricereal is
+                # calculated using Buff163 prices only.
+                price = item.get("pricereal")
+
+                if price is None:
+                    unpriced_items += quantity
+                    continue
+
+                try:
+                    price = Decimal(str(price))
+                except (InvalidOperation, ValueError):
+                    unpriced_items += quantity
+                    continue
+
+                if price < 0:
+                    unpriced_items += quantity
+                    continue
+
+                total_value += price * quantity
+                priced_items += quantity
+
+            # SteamWebAPI uses the last_assetid response header
+            # to indicate that another inventory page is available.
+            last_assetid = (
+                r.headers.get("last_assetid")
+                or r.headers.get("Last-Assetid")
+            )
+
+            if not last_assetid:
                 break
 
-            params["start_assetid"] = data["last_assetid"]
+            params["start_assetid"] = last_assetid
 
-        quantities = Counter(item["name"] for item in inventory)
-        skin_names = list(quantities.keys())
-
-        total_value = 0.0
-
-        for i in range(0, len(skin_names), 500):
-            batch = skin_names[i:i + 500]
-
-            r = requests.post(
-                "https://api.openskin.dev/v1/prices/batch",
-                json={"items": batch},
-                timeout=30
+        if priced_items == 0:
+            raise RuntimeError(
+                "No inventory items had usable Buff163 prices."
             )
-            r.raise_for_status()
-            data = r.json()
 
-            for item in data.get("results", []):
-                name = item.get("item")
-                buff = item.get("buff")
+        if unpriced_items:
+            print(
+                f"Warning: {unpriced_items} items had no usable "
+                "Buff163 price and were excluded from the total."
+            )
 
-                if name and buff and buff.get("ask") is not None:
-                    total_value += float(buff["ask"]) * quantities[name]
+        print(f"Buff163-priced item quantity: {priced_items}")
+        print(f"Items without prices: {unpriced_items}")
+        print(f"Buff163 inventory value: {total_value:.2f} {CURRENCY}")
 
         return f"{total_value:.2f}"
 
-    except Exception as e:
-        print(f"BUFF163 inventory API error: {e}")
-        return "0.00"
+    except (requests.RequestException, ValueError, RuntimeError) as e:
+        print(f"SteamWebAPI inventory error: {e}")
+        return None
 
 
 def get_cs2_hours():
-    url = f"https://api.steampowered.com/IPlayerService/GetOwnedGames/v0001/?steamid={STEAM64_ID}&key={STEAM_API_KEY}&format=json&appids_filter=730"
+    url = (
+        "https://api.steampowered.com/IPlayerService/"
+        "GetOwnedGames/v0001/"
+    )
+
+    params = {
+        "steamid": STEAM64_ID,
+        "key": STEAM_API_KEY,
+        "format": "json",
+        "appids_filter": 730
+    }
 
     try:
-        r = requests.get(url)
+        r = session.get(url, params=params, timeout=30)
         r.raise_for_status()
         data = r.json()
 
         games = data.get("response", {}).get("games", [])
+
         for game in games:
             if game.get("appid") == 730:
                 return str(game.get("playtime_forever", 0) // 60)
 
         return "0"
-    except Exception as e:
+
+    except requests.RequestException as e:
         print(f"Steam API error: {e}")
-        return "0"
+        return None
+
 
 # ---------------- DISCORD UPDATE ---------------- #
 
-def send_discord_update(premier, wingman, player_name, inventory_value, cs2_hours):
-    wingman_rank = WINGMAN_RANKS.get(wingman, str(wingman))
+def send_discord_update(
+    premier,
+    wingman,
+    player_name,
+    inventory_value,
+    cs2_hours
+):
+    wingman_rank = WINGMAN_RANKS.get(
+        wingman,
+        str(wingman)
+    )
 
     payload = {
         "data": {
             "dynamic": [
-                {"type": 1, "name": "name", "value": player_name},
-                {"type": 1, "name": "hours", "value": cs2_hours},
-                {"type": 1, "name": "value", "value": inventory_value},
-                {"type": 1, "name": "premier", "value": str(premier)},
-                {"type": 1, "name": "wingman", "value": wingman_rank}
+                {
+                    "type": 1,
+                    "name": "name",
+                    "value": str(player_name or "Unknown")
+                },
+                {
+                    "type": 1,
+                    "name": "hours",
+                    "value": str(cs2_hours)
+                },
+                {
+                    "type": 1,
+                    "name": "value",
+                    "value": f"${inventory_value}"
+                },
+                {
+                    "type": 1,
+                    "name": "premier",
+                    "value": str(premier or "Unranked")
+                },
+                {
+                    "type": 1,
+                    "name": "wingman",
+                    "value": wingman_rank
+                }
             ]
         }
     }
 
-    url = f"https://discord.com/api/v9/applications/{DISCORD_APPLICATION_ID}/users/{DISCORD_USER_ID}/identities/0/profile"
+    url = (
+        f"https://discord.com/api/v9/applications/"
+        f"{DISCORD_APPLICATION_ID}/users/{DISCORD_USER_ID}"
+        "/identities/0/profile"
+    )
 
     headers = {
         "Content-Type": "application/json",
-        "Authorization": f"Bot {DISCORD_BOT_TOKEN}",
+        "Authorization": f"Bot {DISCORD_BOT_TOKEN}"
     }
 
-    r = requests.patch(url, headers=headers, data=json.dumps(payload))
-    print(f"Discord update: {r.status_code} - {r.text}")
+    try:
+        r = session.patch(
+            url,
+            headers=headers,
+            json=payload,
+            timeout=30
+        )
+
+        r.raise_for_status()
+        print(f"Discord update successful: {r.status_code}")
+        return True
+
+    except requests.RequestException as e:
+        print(f"Discord update failed: {e}")
+
+        if getattr(e, "response", None) is not None:
+            print(e.response.text)
+
+        return False
+
 
 # ---------------- MAIN LOGIC ---------------- #
 
@@ -186,49 +346,63 @@ def check_and_update():
     last_state = load_state()
 
     data = get_leetify_data()
+
     if not data:
-        print("Failed to get Leetify data")
+        print("Failed to get Leetify data.")
         return
 
+    # Do not update Discord with a fake zero if pricing fails.
     inventory_value = get_buff163_value()
+
+    if inventory_value is None:
+        print("Could not retrieve Buff163 inventory value.")
+        print("Skipping Discord update.")
+        return
+
     cs2_hours = get_cs2_hours()
+
+    if cs2_hours is None:
+        print("Could not retrieve CS2 playtime.")
+        print("Skipping Discord update.")
+        return
 
     premier = data.get("ranks", {}).get("premier")
     wingman = data.get("ranks", {}).get("wingman")
     player_name = data.get("name")
 
-    print(f"Current: {premier}, {wingman}, {player_name}, {inventory_value}, {cs2_hours}")
+    print(
+        f"Current: {premier}, {wingman}, {player_name}, "
+        f"${inventory_value}, {cs2_hours} hours"
+    )
+
     print(f"Last: {last_state}")
 
-    if (
-        premier != last_state["premier"]
-        or wingman != last_state["wingman"]
-        or player_name != last_state["name"]
-        or inventory_value != last_state["value"]
-        or cs2_hours != last_state["hours"]
-    ):
-        print("Change detected, updating Discord...")
+    new_state = {
+        "premier": premier,
+        "wingman": wingman,
+        "name": player_name,
+        "value": inventory_value,
+        "hours": cs2_hours
+    }
 
-        send_discord_update(
-            premier,
-            wingman,
-            player_name,
-            inventory_value,
-            cs2_hours
-        )
+    if new_state == last_state:
+        print("No changes detected.")
+        return
 
-        new_state = {
-            "premier": premier,
-            "wingman": wingman,
-            "name": player_name,
-            "value": inventory_value,
-            "hours": cs2_hours
-        }
+    print("Change detected, updating Discord...")
 
+    success = send_discord_update(
+        premier,
+        wingman,
+        player_name,
+        inventory_value,
+        cs2_hours
+    )
+
+    # Only save state after Discord confirms the update.
+    if success:
         save_state(new_state)
-
-    else:
-        print("No changes")
+        print("State saved successfully.")
 
 
 if __name__ == "__main__":
